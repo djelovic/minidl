@@ -38,6 +38,8 @@
     <div class="row"><span class="label">Destination:</span> <span class="mono" id="dest">—</span></div>
     <div class="row"><span class="label">Status:</span> <span id="status" class="badge">—</span></div>
     <div class="row"><span class="label">Progress:</span> <span id="progress">—</span></div>
+    <div class="row"><span class="label">Speed:</span> <span id="speed">—</span></div>
+    <div class="row"><span class="label">Time left:</span> <span id="eta">—</span></div>
 
     <div class="barOuter"><div id="bar" class="barInner"></div></div>
 
@@ -62,10 +64,22 @@
             return n.toFixed(2) + " " + units[i];
         }
 
+        function formatDuration(seconds) {
+            const s = Math.ceil(seconds);
+            const pad = n => String(n).padStart(2, "0");
+            const h = Math.floor(s / 3600);
+            const m = Math.floor(s / 60) % 60;
+            if (h > 0) return `${h}h ${pad(m)}m`;
+            if (m > 0) return `${m}m ${pad(s % 60)}s`;
+            return `${s}s`;
+        }
+
         const statusEl = document.getElementById("status");
         const fileEl = document.getElementById("file");
         const destEl = document.getElementById("dest");
         const progressEl = document.getElementById("progress");
+        const speedEl = document.getElementById("speed");
+        const etaEl = document.getElementById("eta");
         const barEl = document.getElementById("bar");
         const errorEl = document.getElementById("error");
         const cancelEl = document.getElementById("cancel");
@@ -132,6 +146,11 @@
             const pct = j.totalBytes ? (j.bytesDownloaded / j.totalBytes * 100) : 0;
             progressEl.textContent = `${downloaded} / ${total} (${pct.toFixed(2)}%)`;
             barEl.style.width = Math.min(100, pct) + "%";
+
+            // Speed is null unless downloading; without a speed or a total there's no estimate.
+            speedEl.textContent = j.bytesPerSecond != null ? formatBytes(j.bytesPerSecond) + "/s" : "—";
+            etaEl.textContent = j.bytesPerSecond && j.totalBytes
+                ? formatDuration((j.totalBytes - j.bytesDownloaded) / j.bytesPerSecond) : "—";
 
             errorEl.textContent = j.error || "";
 

@@ -22,7 +22,13 @@ public class IndexModel(DownloadManager manager) : PageModel
 
         // Start the download here, then Post/Redirect/Get to the status page so a
         // browser refresh re-issues a harmless GET instead of re-submitting the form.
-        await _manager.StartAsync(url, ct);
+        var status = await _manager.StartAsync(url, ct);
+        if (status.Status == DownloadStatus.Failed)
+        {
+            // Nothing was started, so there's no progress to show.
+            ModelState.AddModelError("url", status.Error ?? "Could not start the download.");
+            return Page();
+        }
         return RedirectToPage("Download", new { url });
     }
 }

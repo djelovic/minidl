@@ -2,7 +2,7 @@
 
 A mini ASP.NET Core download manager. You paste a URL, the server downloads the
 file in the background, and a progress page streams live status (bytes, percent,
-state) over Server-Sent Events. Downloads can be paused, resumed, and cancelled,
+state, speed, time remaining) over Server-Sent Events. Downloads can be paused, resumed, and cancelled,
 and partially downloaded files resume from where they left off via HTTP range
 requests.
 

@@ -119,11 +119,7 @@ public partial class DownloadManager(
 		using var _ = await _lock.LockAsync(ct);
 
 		// Already running: report its live state.
-		if (_jobs.TryGetValue(url, out var existing)) {
-			var j = existing.Job;
-			var running = j.IsWaiting ? DownloadStatus.Retrying : DownloadStatus.Downloading;
-			return new JobStatus(url, j.FileName, j.DestinationPath, j.BytesDownloaded, j.TotalBytes, running, null);
-		}
+		if (_jobs.TryGetValue(url, out var existing)) return existing.Job.GetRunningStatus();
 
 		// (Re)starting clears any prior failure for this URL.
 		ClearFailure(url);
@@ -137,6 +133,10 @@ public partial class DownloadManager(
 			RecordFailure(url, ex);
 			return new JobStatus(url, "-", "-", 0, null, DownloadStatus.Failed, ex.Message);
 		}
+
+		// Another URL is being downloaded to the same file: refuse, without recording
+		// anything, so this URL can be started once the other one is done.
+		if (GetConflictStatus(url, job.DestinationPath) is { } conflict) return conflict;
 
 		// Already fully downloaded on disk (no partial): report completed.
 		if (File.Exists(job.DestinationPath) && !File.Exists(job.PartPath)) {
@@ -153,6 +153,16 @@ public partial class DownloadManager(
 		// until the worker reads the response headers (the stream will fill it in).
 		var startBytes = TryGetFileSize(job.PartPath) ?? 0;
 		return new JobStatus(url, job.FileName, job.DestinationPath, startBytes, null, DownloadStatus.Downloading, null);
+	}
+
+	// For a URL that isn't running: the status to report if another URL's running
+	// job is writing to the same destination, or null if none is. Ignores case
+	// because the file system may. Must be called under _lock.
+	private JobStatus? GetConflictStatus(string url, string destinationPath) {
+		var other = _jobs.Values.Select(e => e.Job).FirstOrDefault(j =>
+			string.Equals(j.DestinationPath, destinationPath, StringComparison.OrdinalIgnoreCase));
+		return other == null ? null : new JobStatus(url, Path.GetFileName(destinationPath), destinationPath, 0, null, DownloadStatus.Failed,
+			$"Another download is already writing to the same file: {other.Url}");
 	}
 
 	public ValueTask<JobStatus> StartAsync(string url, CancellationToken ct) => StartOrResume(url, ct);
@@ -191,6 +201,9 @@ public partial class DownloadManager(
 				return new JobStatus(url, "-", "-", 0, null, DownloadStatus.Failed, ex.Message);
 			}
 			fileName = Path.GetFileName(dest);
+
+			// The partial belongs to another URL's running job: leave it alone.
+			if (GetConflictStatus(url, dest) is { } conflict) return conflict;
 		}
 
 		// Cancel is a hard stop: drop the partial. Pause keeps it for resume.
@@ -209,11 +222,7 @@ public partial class DownloadManager(
 	public async ValueTask<JobStatus> GetAsync(string url, CancellationToken ct) {
 		using var _ = await _lock.LockAsync(ct);
 
-		if (_jobs.TryGetValue(url, out var entry)) {
-			var j = entry.Job;
-			var status = j.IsWaiting ? DownloadStatus.Retrying : DownloadStatus.Downloading;
-			return new JobStatus(url, j.FileName, j.DestinationPath, j.BytesDownloaded, j.TotalBytes, status, null);
-		}
+		if (_jobs.TryGetValue(url, out var entry)) return entry.Job.GetRunningStatus();
 
 		string dest;
 		try {
@@ -292,8 +301,7 @@ public partial class DownloadManager(
 			if (running != null) {
 				// Capture the live total so we never need a probe once it ends.
 				if (running.TotalBytes is long t) { remoteTotal = t; remoteProbed = true; }
-				var s = running.IsWaiting ? DownloadStatus.Retrying : DownloadStatus.Downloading;
-				status = new JobStatus(url, running.FileName, running.DestinationPath, running.BytesDownloaded, running.TotalBytes, s);
+				status = running.GetRunningStatus();
 			}
 			else if (!File.Exists(partPath) && File.Exists(dest)) {
 				var size = TryGetFileSize(dest) ?? 0;
@@ -376,34 +384,47 @@ public partial class DownloadManager(
 
 			using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
 
-			var status = (int)response.StatusCode;
-			if (status >= 400 && status < 500) {
-				throw new PermanentDownloadException($"Server responded with {status} {response.ReasonPhrase}.");
+			// We asked for the bytes after the ones we have and the server says there are
+			// none: a previous run got everything but stopped before the rename below.
+			// If the server reports a size that differs from ours, the partial doesn't
+			// match the remote file, so that's still handled as an error.
+			var alreadyComplete = response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable
+				&& file.Length > 0
+				&& (response.Content.Headers.ContentRange?.Length ?? file.Length) == file.Length;
+
+			if (alreadyComplete) {
+				yield return (file.Length, file.Length);
 			}
-			response.EnsureSuccessStatusCode();
+			else {
+				var status = (int)response.StatusCode;
+				if (status >= 400 && status < 500) {
+					throw new PermanentDownloadException($"Server responded with {status} {response.ReasonPhrase}.");
+				}
+				response.EnsureSuccessStatusCode();
 
-			var append = response.StatusCode == HttpStatusCode.PartialContent && file.Length > 0;
-			if (append) {
-				file.Seek(0, SeekOrigin.End);
-			}
-			else if (file.Length > 0) {
-				file.SetLength(0);
-				yield return (file.Length, null);
-			}
+				var append = response.StatusCode == HttpStatusCode.PartialContent && file.Length > 0;
+				if (append) {
+					file.Seek(0, SeekOrigin.End);
+				}
+				else if (file.Length > 0) {
+					file.SetLength(0);
+					yield return (file.Length, null);
+				}
 
-			long? totalBytes =
-				response.Content.Headers.ContentRange?.Length is long rangeLen ? rangeLen :
-				response.Content.Headers.ContentLength is long contentLen ? (append ? contentLen + file.Length : contentLen) :
-				null;
+				long? totalBytes =
+					response.Content.Headers.ContentRange?.Length is long rangeLen ? rangeLen :
+					response.Content.Headers.ContentLength is long contentLen ? (append ? contentLen + file.Length : contentLen) :
+					null;
 
-			yield return (file.Length, totalBytes);
-
-			await using var responseStream = await response.Content.ReadAsStreamAsync(ct);
-			var buffer = new byte[81920];
-			int read;
-			while ((read = await responseStream.ReadAsync(buffer, ct)) > 0) {
-				await file.WriteAsync(buffer.AsMemory(0, read), ct);
 				yield return (file.Length, totalBytes);
+
+				await using var responseStream = await response.Content.ReadAsStreamAsync(ct);
+				var buffer = new byte[81920];
+				int read;
+				while ((read = await responseStream.ReadAsync(buffer, ct)) > 0) {
+					await file.WriteAsync(buffer.AsMemory(0, read), ct);
+					yield return (file.Length, totalBytes);
+				}
 			}
 		}
 
@@ -424,6 +445,7 @@ public partial class DownloadManager(
 				await foreach (var (downloaded, total) in DownloadFileAsync(new Uri(job.Url), job.DestinationPath, ct).WithCancellation(ct)) {
 					job.BytesDownloaded = downloaded;
 					job.TotalBytes = total;
+					job.Speed.Report(downloaded);
 				}
 				return; // success
 			}
